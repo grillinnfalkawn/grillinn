@@ -530,9 +530,13 @@ function renderSales(data) {
 }
 
 // ── ORDER HISTORY ─────────────────────────────────────────
+let historyFetchSeq = 0;   // newest History request wins; older, slower replies are ignored
+let historySearchPending = false;   // true while a typed search is waiting out its short delay
+
 function loadHistory() {
-  const main = document.getElementById('mainContent');
-  main.innerHTML = renderHistoryFilters() + skeletonCards(4);
+  paintHistoryChrome();               // never touches the search box if it already exists
+  const results = document.getElementById('historyResults');
+  if (results) results.innerHTML = skeletonCards(4);
 
   // One endpoint now for every combination: a text search (order #, phone,
   // name, or an item in the order — "pasta" finds every order containing a
@@ -544,57 +548,73 @@ function loadHistory() {
   if (historyTypeFilter.length) params.set('types', historyTypeFilter.join(','));
   if (historyStatusFilter.length) params.set('statuses', historyStatusFilter.join(','));
 
+  const seq = ++historyFetchSeq;
   authFetch(SERVER_URL + '/api/search-orders?' + params.toString())
     .then(r => { if (r.status === 401) { handleUnauthorized(); throw new Error('unauthorized'); } return r.json(); })
-    .then(orders => renderHistory(orders))
+    .then(orders => { if (seq === historyFetchSeq) renderHistory(orders); })
     .catch(e => {
-      if (e.message === 'unauthorized') return;
-      main.innerHTML = renderHistoryFilters() + '<div class="empty-state">Could not load orders. Check your connection.</div>';
+      if (e.message === 'unauthorized' || seq !== historyFetchSeq) return;
+      const box = document.getElementById('historyResults');
+      if (box) box.innerHTML = '<div class="empty-state">Could not load orders. Check your connection.</div>';
     });
 }
 
-function renderHistoryFilters() {
+// Draws the date row, filter chips, search box and "all dates" line. The
+// search box is created ONCE; after that only the parts around it are redrawn.
+// (It used to be rebuilt on every search, which dropped characters typed while
+// the request was running and kicked the cursor out of the box.)
+function historyTopHtml() {
   const isToday = historyDate === toDateStr(new Date());
   const hasActiveFilters = !!historySearchQuery || historyTypeFilter.length > 0 || historyStatusFilter.length > 0;
-
-  // Order-type and status filters are multi-select chips — tap toggles
-  // that one value in/out of the list; [] on either means "no filter on
-  // that dimension". Same horizontally-scrolling single-row strip as the
-  // rest of this page, so a phone screen never has to stack them into
-  // extra rows.
   const typeOptions = ['Delivery', 'Takeaway', 'Dine In'];
   const statusOptions = [
     ['printed', '✅ Printed'], ['print_failed', '⚠️ Print Failed'], ['voided', '🚫 Voided'],
     ['cancelled', '🚫 Cancelled'], ['rejected', '✕ Rejected']
   ];
-
   const typeChipsHtml = '<div class="chip-row scroll-strip">' +
     typeOptions.map(t =>
       '<button class="btn-quick ' + (historyTypeFilter.includes(t) ? 'active' : '') + '" onclick="toggleHistoryTypeFilter(&quot;' + t + '&quot;)">' + t + '</button>'
     ).join('') +
   '</div>';
-
   const statusChipsHtml = '<div class="chip-row scroll-strip">' +
     statusOptions.map(([val, label]) =>
       '<button class="btn-quick ' + (historyStatusFilter.includes(val) ? 'active' : '') + '" onclick="toggleHistoryStatusFilter(&quot;' + val + '&quot;)">' + label + '</button>'
     ).join('') +
   '</div>';
-
-  // "Clear all" lives in the date row, not at the end of the scrolling
-  // status strip — there it would sit off-screen to the right on a phone,
-  // and putting it at the front would make the chips jump sideways every
-  // time a filter is toggled. The date row has spare room and never shifts.
+  // "Clear all" lives in the date row so it never shifts the scrolling chips.
   return '<div class="date-range-row">' +
       '<button class="btn-quick ' + (isToday && !historySearchAllDates ? 'active' : '') + '" onclick="setHistoryDate(null)">Today</button>' +
       '<input type="date" value="' + historyDate + '" onchange="setHistoryDate(this.value)">' +
       (hasActiveFilters ? '<button class="btn-quick" style="margin-left:auto;color:var(--red);border-color:var(--red);" onclick="clearHistoryFilters()">✕ Clear</button>' : '') +
     '</div>' +
     typeChipsHtml +
-    statusChipsHtml +
-    '<div class="search-row">' +
-      '<input type="text" class="search-input" placeholder="🔍 Name, order #, phone or item..." value="' + historySearchQuery.replace(/"/g,'&quot;') + '" oninput="onHistorySearch(this.value)">' +
-    '</div>' +
-    (historySearchQuery ? '<label style="display:flex;align-items:center;gap:0.5rem;font-size:0.8rem;color:var(--muted);margin-bottom:0.8rem;"><input type="checkbox" ' + (historySearchAllDates?'checked':'') + ' onchange="historySearchAllDates=this.checked;loadHistory()"> Search all dates</label>' : '');
+    statusChipsHtml;
+}
+
+function historyScopeHtml() {
+  return historySearchQuery
+    ? '<label style="display:flex;align-items:center;gap:0.5rem;font-size:0.8rem;color:var(--muted);margin-bottom:0.8rem;"><input type="checkbox" ' + (historySearchAllDates?'checked':'') + ' onchange="historySearchAllDates=this.checked;loadHistory()"> Search all dates</label>'
+    : '';
+}
+
+function paintHistoryChrome() {
+  const main = document.getElementById('mainContent');
+  const input = document.getElementById('historySearchInput');
+  if (input && main.contains(input) && document.getElementById('historyResults')) {
+    document.getElementById('historyTop').innerHTML = historyTopHtml();
+    document.getElementById('historyScopeSlot').innerHTML = historyScopeHtml();
+    // Only overwrite the box if the person is NOT typing in it (e.g. a search
+    // sent from elsewhere, or "Clear").
+    if (!historySearchPending && document.activeElement !== input && input.value.trim() !== historySearchQuery) input.value = historySearchQuery;
+  } else {
+    main.innerHTML =
+      '<div id="historyTop">' + historyTopHtml() + '</div>' +
+      '<div class="search-row">' +
+        '<input type="text" id="historySearchInput" class="search-input" placeholder="🔍 Name, order #, phone or item..." value="' + historySearchQuery.replace(/"/g,'&quot;') + '" oninput="onHistorySearch(this.value)" autocomplete="off" autocorrect="off" spellcheck="false">' +
+      '</div>' +
+      '<div id="historyScopeSlot">' + historyScopeHtml() + '</div>' +
+      '<div id="historyResults"></div>';
+  }
 }
 
 function toggleHistoryTypeFilter(type) {
@@ -614,6 +634,8 @@ function clearHistoryFilters() {
   historySearchAllDates = false;
   historyTypeFilter = [];
   historyStatusFilter = [];
+  clearTimeout(historySearchDebounce); historySearchPending = false;
+  const hs = document.getElementById('historySearchInput'); if (hs) hs.value = '';
   loadHistory();
 }
 
@@ -625,39 +647,21 @@ function setHistoryDate(d) {
 let historySearchDebounce = null;
 function onHistorySearch(value) {
   clearTimeout(historySearchDebounce);
-  historySearchDebounce = setTimeout(() => { historySearchQuery = value.trim(); loadHistory(); }, 400);
+  historySearchPending = true;
+  historySearchDebounce = setTimeout(() => { historySearchPending = false; historySearchQuery = value.trim(); loadHistory(); }, 400);
 }
 
 function renderHistory(orders) {
-  const main = document.getElementById('mainContent');
-
-  // Capture focus + caret BEFORE we blow away the DOM, so a debounce-driven
-  // re-render (which replaces the whole search box) doesn't kick the cursor
-  // out of the field after the first character. Previously this restoration
-  // was an empty stub, so every keystroke past the debounce lost focus and
-  // the admin had to re-tap the box for each character.
-  const prev = document.querySelector('.search-input');
-  const wasFocused = !!prev && document.activeElement === prev;
-  const caretStart = wasFocused ? prev.selectionStart : null;
-  const caretEnd = wasFocused ? prev.selectionEnd : null;
-
+  // Only the results list is redrawn here; the search box and chips are left
+  // exactly as they are, so typing is never interrupted.
+  const box = document.getElementById('historyResults');
+  if (!box) return;                   // the person has left the History tab
   if (orders.length === 0) {
     const hasActiveFilters = !!historySearchQuery || historyTypeFilter.length > 0 || historyStatusFilter.length > 0;
     const msg = hasActiveFilters ? 'No orders found matching the selected filters.' : 'No orders found.';
-    main.innerHTML = renderHistoryFilters() + '<div class="empty-state">' + msg + '</div>';
+    box.innerHTML = '<div class="empty-state">' + msg + '</div>';
   } else {
-    main.innerHTML = renderHistoryFilters() + orders.map(renderOrderCard).join('');
-  }
-
-  if (wasFocused) {
-    const input = document.querySelector('.search-input');
-    if (input) {
-      input.focus();
-      // Restore the caret where it was (default to end if unavailable).
-      const len = input.value.length;
-      try { input.setSelectionRange(caretStart == null ? len : caretStart, caretEnd == null ? len : caretEnd); }
-      catch (e) {}
-    }
+    box.innerHTML = orders.map(renderOrderCard).join('');
   }
 }
 
@@ -670,6 +674,7 @@ const KNOWN_STATUSES = { printed:'✅ Printed', pending:'⏳ Pending', rejected:
 // counts as that day's sale) or cancel it (its stock goes back on sale).
 let preorderData = { orders: [], counts: { overdue: 0, today: 0, upcoming: 0, total: 0 } };
 let preorderNotified = false;
+let preorderLoadedAt = Date.now();
 setInterval(function () { if (dashPassword) checkPreorders(false); }, 60000);
 
 function fmtWhen(v) {
@@ -693,6 +698,7 @@ function checkPreorders(first) {
   dashFetch('/api/preorders').then(r => r.json()).then(data => {
     if (!data || !data.counts) return;
     preorderData = data;
+    preorderLoadedAt = Date.now();
     updatePreorderBadge(data.counts);
     if (first && !preorderNotified) { preorderNotified = true; showPreorderNotice(data.counts); }
     if (currentTab === 'preorders') renderPreorders();
@@ -726,12 +732,14 @@ function loadPreorders() {
   dashFetch('/api/preorders').then(r => r.json()).then(data => {
     if (!data || !data.counts) return;
     preorderData = data;
+    preorderLoadedAt = Date.now();
     updatePreorderBadge(data.counts);
     renderPreorders();
   }).catch(() => { if (main) main.innerHTML = '<div class="empty-state" style="color:var(--red);">Could not load pre-orders. Check your connection.</div>'; });
 }
 
 function preMinsToDue(o) {
+  if (typeof o.mins_to_due === 'number') return o.mins_to_due - (Date.now() - preorderLoadedAt) / 60000;   // server clock
   const d = new Date(String(o.fulfil_at || '').replace(' ', 'T'));
   return isNaN(d.getTime()) ? null : (d.getTime() - Date.now()) / 60000;
 }
@@ -835,7 +843,7 @@ function orderPaymentRowHtml(o) {
       '<input id="cash-' + o.id + '" type="number" min="0" step="any" inputmode="decimal" placeholder="Cash received" value="' + escapeHtml(String(cr)) + '" ' + (isCash ? '' : 'disabled') +
       ' style="width:7.2rem;padding:0.25rem 0.4rem;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:inherit;" onchange="orderCashSave(' + o.id + ', this.value)" onkeydown="if(event.key===&quot;Enter&quot;)this.blur()"> ' + diff + '</span>' +
     (paid && o.paid_at ? '<span style="color:var(--muted);font-size:0.72rem;">paid ' + escapeHtml(fmtWhen(o.paid_at)) + '</span>' : '') +
-    (!paid && !isCash ? '<button class="btn-quick" onclick="orderCopyPayLink(' + o.id + ', this)">🔗 Copy pay link</button>' : '') +
+    (!paid && !isCash && (o.source !== 'pos' || o.order_type === 'Delivery') ? '<button class="btn-quick" onclick="orderCopyPayLink(' + o.id + ', this)">🔗 Copy pay link</button>' : '') +
     (untracked ? '<span style="font-size:0.68rem;color:var(--muted);">(before payment tracking)</span>' : '') +
   '</div>';
 }
@@ -1092,6 +1100,60 @@ function payLinkCancel(id) {
     if (payLinkCurrent && payLinkCurrent.id === id) { payLinkCurrent = null; renderPayLinkResult(); }
     loadPayLinks();
   }).catch(() => alert('Network error — try again.'));
+}
+
+// ── Fruit-dessert box packing (mirrors fruit_dessert_packing() in orders.py) ──
+// Fruit desserts are packed by size, not per item: a small box holds 2 "big" (priced at
+// or above the threshold) or 3 "small" desserts, a large box 4 big or 6 small (mixes by
+// proportion); bigger orders use several boxes and the cheapest combination wins.
+const FRUIT_PACK_DEFAULTS = { fruit_box_s_price: 6, fruit_box_l_price: 7, fruit_s_fits_big: 2, fruit_s_fits_small: 3, fruit_l_fits_big: 4, fruit_l_fits_small: 6, fruit_big_from_price: 250 };
+const FRUIT_PACK_FIELDS = [   // [key, label, min, max]
+  ['fruit_box_s_price', 'Small box price', 0, 500],
+  ['fruit_s_fits_big', 'Small box holds ... big desserts', 1, 50],
+  ['fruit_s_fits_small', 'Small box holds ... small desserts', 1, 50],
+  ['fruit_box_l_price', 'Large box price', 0, 500],
+  ['fruit_l_fits_big', 'Large box holds ... big desserts', 1, 50],
+  ['fruit_l_fits_small', 'Large box holds ... small desserts', 1, 50],
+  ['fruit_big_from_price', '"Big" dessert = priced at or above', 1, 10000]
+];
+function fruitPackCost(nBig, nSmall, rates) {
+  const r = Object.assign({}, FRUIT_PACK_DEFAULTS, rates || {});
+  const boxes = [[+r.fruit_box_s_price, +r.fruit_s_fits_big, +r.fruit_s_fits_small], [+r.fruit_box_l_price, +r.fruit_l_fits_big, +r.fruit_l_fits_small]]
+    .filter(b => b[1] >= 1 && b[2] >= 1);
+  if (!boxes.length || (nBig <= 0 && nSmall <= 0)) return 0;
+  const memo = {};
+  function go(b, s) {
+    if (b <= 0 && s <= 0) return 0;
+    const key = b + ',' + s;
+    if (memo[key] !== undefined) return memo[key];
+    let best = Infinity;
+    boxes.forEach(([price, cb, cs]) => {
+      for (let x = 0; x <= Math.min(b, cb); x++) {
+        const ymax = Math.min(s, Math.floor((cb * cs - x * cs) / cb));
+        if (x + ymax < 1) continue;
+        const c = price + go(b - x, s - ymax);
+        if (c < best) best = c;
+      }
+    });
+    if (best === Infinity) best = boxes[0][0] * (b + s);
+    return (memo[key] = best);
+  }
+  return go(nBig, nSmall);
+}
+
+// The "Fruit dessert boxes" block inside Settings > Packing Charges.
+function fruitPackingSettingsHtml(pr) {
+  const v = Object.assign({}, FRUIT_PACK_DEFAULTS, pr || {});
+  return '<div style="margin-top:1rem;padding-top:0.8rem;border-top:2px solid var(--border);">' +
+    '<div style="font-weight:800;margin-bottom:0.3rem;">🍰 Fruit dessert boxes</div>' +
+    '<div style="font-size:0.8rem;color:var(--muted);margin-bottom:0.6rem;line-height:1.5;">Fruit desserts (the “Viral Fruit Desserts” category) share boxes instead of a fee per item. A <b>big</b> dessert is one priced at or above the amount below; the rest are <b>small</b>. A box can also hold a mix (for example 1 big + 1 small fit a small box). Bigger orders use several boxes and the cheapest combination is picked automatically. Delivery &amp; Takeaway only.</div>' +
+    FRUIT_PACK_FIELDS.map(([key, label, lo, hi]) =>
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;padding:0.4rem 0;border-bottom:1px solid var(--border);">' +
+        '<span style="font-size:0.88rem;">' + label + '</span>' +
+        '<div style="display:flex;align-items:center;gap:0.3rem;"><span style="color:var(--muted);">' + (key.indexOf('price') !== -1 ? '₹' : '') + '</span>' +
+        '<input class="settings-input" type="number" min="' + lo + '" max="' + hi + '" id="pkRate_' + key + '" value="' + (v[key] != null ? v[key] : FRUIT_PACK_DEFAULTS[key]) + '" style="width:80px;margin:0;text-align:right;"></div>' +
+      '</div>'
+    ).join('') + '</div>';
 }
 
 function renderOrderCard(order) {
@@ -2193,6 +2255,11 @@ function collectSettingsFromForm() {
       const val = el ? parseInt(el.value) : NaN;
       packing_rates[key] = (!isNaN(val) && val >= 0) ? val : (prev[key] != null ? prev[key] : 0);
     });
+    FRUIT_PACK_FIELDS.forEach(([key, label, lo, hi]) => {
+      const el = document.getElementById('pkRate_' + key);
+      const val = el ? parseInt(el.value) : NaN;
+      packing_rates[key] = (!isNaN(val) && val >= lo && val <= hi) ? val : (prev[key] != null ? prev[key] : FRUIT_PACK_DEFAULTS[key]);
+    });
   }
 
   const out = { banner, special_dates, threshold_offer, qty_offers: currentSettings.qty_offers || [], delivery_drivers, preorder_time, delivery_control, printer_name };
@@ -2686,6 +2753,7 @@ function renderSettings() {
           '<div style="display:flex;align-items:center;gap:0.3rem;"><span style="color:var(--muted);">₹</span><input class="settings-input" type="number" min="0" max="500" id="pkRate_' + key + '" value="' + (pr[key] != null ? pr[key] : 0) + '" style="width:80px;margin:0;text-align:right;"></div>' +
         '</div>'
       ).join('') +
+    fruitPackingSettingsHtml(pr) +
     '</div>';
 
 
