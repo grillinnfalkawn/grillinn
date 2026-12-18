@@ -88,6 +88,25 @@
   .sales-row span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;}
   .sales-row span:last-child{font-weight:700;color:var(--orange);flex-shrink:0;}
   .sales-empty,.empty-state{text-align:center;color:var(--muted);padding:3rem 1rem;font-size:0.9rem;}
+  .sales-item-controls{display:flex;gap:0.5rem;margin-bottom:0.6rem;}
+  .sales-item-controls .search-input{flex:1;min-width:0;}
+  .sales-item-cat{background:var(--panel);border:1px solid var(--border);border-radius:9px;color:var(--white);padding:0.5rem 0.5rem;font-size:14px;min-height:38px;max-width:44%;}
+  .sales-item-row{display:grid;grid-template-columns:1fr auto auto;align-items:center;gap:0.6rem;padding:0.5rem 0;border-bottom:1px solid var(--border);font-size:0.87rem;}
+  .sales-item-row:last-child{border-bottom:none;}
+  .sales-item-name{font-weight:600;word-break:break-word;}
+  .sales-item-sub{font-size:0.72rem;color:var(--muted);}
+  .sales-item-qty{color:var(--muted);text-align:right;white-space:nowrap;}
+  .sales-item-amt{text-align:right;font-weight:700;color:var(--orange);white-space:nowrap;min-width:64px;}
+  .cust-row{display:grid;grid-template-columns:2.1rem 1fr auto auto;align-items:center;gap:0.45rem;padding:0.55rem 0;border-bottom:1px solid var(--border);font-size:0.86rem;}
+  .cust-row:last-child{border-bottom:none;}
+  .cust-rank{text-align:center;color:var(--muted);font-weight:700;font-size:0.78rem;}
+  .cust-name{font-weight:600;word-break:break-word;}
+  .cust-sub{font-size:0.72rem;color:var(--muted);}
+  .cust-sub a{color:var(--muted);text-decoration:underline;}
+  .cust-metric{text-align:right;line-height:1.15;color:var(--muted);min-width:3rem;white-space:nowrap;}
+  .cust-metric b{display:block;font-size:0.9rem;font-weight:600;}
+  .cust-metric small{font-size:0.66rem;}
+  .cust-metric.hot b{color:var(--orange);font-weight:800;}
   .loading{text-align:center;color:var(--muted);padding:2rem;font-size:0.85rem;}
 
   /* ── Order cards (History) — Bebas Neue order numbers, per-type and
@@ -458,6 +477,16 @@ let salesStart = toDateStr(new Date());
 let salesEnd = toDateStr(new Date());
 let activeQuick = 'today';
 
+let salesView = 'summary';          // 'summary', 'items' or 'customers'
+let salesFetchSeq = 0;              // newest request wins; slower older replies are ignored
+let salesItems = { data: null, sort: 'qty', query: '', cat: '' };
+let salesCust = { data: null, by: 'amount', query: '', limit: 25 };
+
+function setSalesView(view) {
+  salesView = view;
+  loadSales(activeQuick === 'custom' ? 'custom' : activeQuick);
+}
+
 function loadSales(quick) {
   const main = document.getElementById('mainContent');
   const today = new Date();
@@ -466,31 +495,222 @@ function loadSales(quick) {
   else if (quick === 'yesterday') { const y = new Date(today); y.setDate(y.getDate()-1); salesStart = salesEnd = toDateStr(y); activeQuick = 'yesterday'; }
   else if (quick === 'week') { const w = new Date(today); w.setDate(w.getDate()-6); salesStart = toDateStr(w); salesEnd = toDateStr(today); activeQuick = 'week'; }
   else if (quick === 'month') { const m = new Date(today); m.setDate(m.getDate()-29); salesStart = toDateStr(m); salesEnd = toDateStr(today); activeQuick = 'month'; }
+  else if (quick === 'thismonth') { salesStart = toDateStr(new Date(today.getFullYear(), today.getMonth(), 1)); salesEnd = toDateStr(today); activeQuick = 'thismonth'; }
+  else if (quick === 'lastmonth') { salesStart = toDateStr(new Date(today.getFullYear(), today.getMonth() - 1, 1)); salesEnd = toDateStr(new Date(today.getFullYear(), today.getMonth(), 0)); activeQuick = 'lastmonth'; }
+  else if (quick === 'year') { salesStart = toDateStr(new Date(today.getFullYear(), 0, 1)); salesEnd = toDateStr(today); activeQuick = 'year'; }
+  else if (quick === 'lastyear') { salesStart = toDateStr(new Date(today.getFullYear() - 1, 0, 1)); salesEnd = toDateStr(new Date(today.getFullYear() - 1, 11, 31)); activeQuick = 'lastyear'; }
   else { activeQuick = 'custom'; }
+  if (salesStart > salesEnd) { const t = salesStart; salesStart = salesEnd; salesEnd = t; }
 
   main.innerHTML = renderSalesFilters() + skeletonCards(3);
 
-  authFetch(SERVER_URL + '/api/sales-summary?start=' + salesStart + '&end=' + salesEnd)
+  const seq = ++salesFetchSeq;
+  const endpoint = salesView === 'items' ? '/api/sales-items' : salesView === 'customers' ? '/api/sales-customers' : '/api/sales-summary';
+  authFetch(SERVER_URL + endpoint + '?start=' + salesStart + '&end=' + salesEnd)
     .then(r => { if (r.status === 401) { handleUnauthorized(); throw new Error('unauthorized'); } return r.json(); })
-    .then(data => renderSales(data))
+    .then(data => {
+      if (seq !== salesFetchSeq || currentTab !== 'sales') return;
+      if (salesView === 'items') renderSalesItems(data);
+      else if (salesView === 'customers') renderSalesCustomers(data);
+      else renderSales(data);
+    })
     .catch(e => {
-      if (e.message === 'unauthorized') return;
+      if (e.message === 'unauthorized' || seq !== salesFetchSeq || currentTab !== 'sales') return;
       main.innerHTML = renderSalesFilters() + '<div class="empty-state">Could not load sales data. Check your connection.</div>';
     });
 }
 
 function renderSalesFilters() {
+  const views = [['summary', '📊 Summary'], ['items', '🍽️ By Item'], ['customers', '🏆 Customers']];
+  const labels = { today: 'Today', yesterday: 'Yesterday', week: 'Last 7 Days', thismonth: 'This Month', lastmonth: 'Last Month', month: 'Last 30 Days', year: 'This Year', lastyear: 'Last Year' };
+  let csv = '';
+  if (salesView === 'items') csv = '/api/export-items-csv?start=' + salesStart + '&end=' + salesEnd;
+  if (salesView === 'customers') csv = '/api/export-customers-csv?start=' + salesStart + '&end=' + salesEnd + '&by=' + salesCust.by;
   return '<div class="chip-row scroll-strip">' +
-    ['today','yesterday','week','month'].map(q =>
-      '<button class="btn-quick ' + (activeQuick === q ? 'active' : '') + '" onclick="loadSales(\'' + q + '\')">' +
-        ({today:'Today',yesterday:'Yesterday',week:'Last 7 Days',month:'Last 30 Days'})[q] + '</button>'
+      views.map(v => '<button class="btn-quick ' + (salesView === v[0] ? 'active' : '') + '" onclick="setSalesView(\'' + v[0] + '\')">' + v[1] + '</button>').join('') +
+    '</div>' +
+  '<div class="chip-row scroll-strip">' +
+    Object.keys(labels).map(q =>
+      '<button class="btn-quick ' + (activeQuick === q ? 'active' : '') + '" onclick="loadSales(\'' + q + '\')">' + labels[q] + '</button>'
     ).join('') +
   '</div>' +
   '<div class="date-range-row">' +
     '<input type="date" value="' + salesStart + '" onchange="salesStart=this.value;loadSales(\'custom\')">' +
     '<span class="to-label">to</span>' +
     '<input type="date" value="' + salesEnd + '" onchange="salesEnd=this.value;loadSales(\'custom\')">' +
+    (csv ? '<button class="btn-quick" style="margin-left:auto;" onclick="downloadAuthedFile(\'' + csv + '\', \'' + (salesView === 'customers' ? 'top_customers.csv' : 'item_sales.csv') + '\')">⬇️ CSV</button>' : '') +
   '</div>';
+}
+
+// ── Top customers ────────────────────────────────────────────────────
+// Customers are identified by phone number. The search box is built once and
+// only the list below it is redrawn, so typing is never interrupted.
+// Rupees with two decimals only when there is a fraction: 5120.5 -> 5120.50, 2400 -> 2400
+function fmtRs(v) { const n = Math.round((Number(v) || 0) * 100) / 100; return n % 1 === 0 ? String(n) : n.toFixed(2); }
+const custMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function fmtShortDate(s) {   // '2026-12-16' -> '16 Dec 2026'
+  const p = String(s || '').split('-');
+  if (p.length !== 3) return String(s || '');
+  return parseInt(p[2], 10) + ' ' + custMonths[parseInt(p[1], 10) - 1] + ' ' + p[0];
+}
+
+function renderSalesCustomers(data) {
+  const main = document.getElementById('mainContent');
+  if (!data || !Array.isArray(data.customers) || data.customers.length === 0) {
+    salesCust.data = null;
+    const why = data && data.unidentified_orders > 0
+      ? data.unidentified_orders + ' order(s) in this range have no phone number, so no customers can be listed.'
+      : 'No confirmed orders in this date range.';
+    main.innerHTML = renderSalesFilters() + '<div class="sales-empty">📭 ' + why + '</div>';
+    return;
+  }
+  salesCust.data = data;
+  salesCust.limit = 25;
+
+  main.innerHTML = renderSalesFilters() + '<div class="rise-in">' +
+    '<div class="sales-summary-card">' +
+      '<div class="sales-total-label">Customers</div>' +
+      '<div class="sales-total-value">' + data.customer_count + '</div>' +
+      '<div class="sales-total-sub">' + data.repeat_customers + ' ordered more than once · ₹' + fmtRs(data.total_amount) + ' from ' + data.identified_orders + ' orders · ' + data.start_date + (data.start_date !== data.end_date ? ' to ' + data.end_date : '') + '</div>' +
+      (data.unidentified_orders > 0 ? '<div class="sales-total-sub" style="margin-top:0.35rem;">ℹ️ ' + data.unidentified_orders + ' order(s) worth ₹' + fmtRs(data.unidentified_amount) + ' have no phone number and are not counted here.</div>' : '') +
+    '</div>' +
+    '<div class="sales-section">' +
+      '<div class="sales-item-controls">' +
+        '<input type="text" id="salesCustSearch" class="search-input" placeholder="🔍 Search name or phone..." value="' + escapeHtml(salesCust.query) + '" oninput="onSalesCustSearch(this.value)" autocomplete="off" autocorrect="off" spellcheck="false">' +
+      '</div>' +
+      '<div class="chip-row scroll-strip" id="salesCustSortRow"></div>' +
+      '<div class="sales-section-title" id="salesCustCount"></div>' +
+      '<div id="salesCustRows"></div>' +
+    '</div>' +
+  '</div>';
+  paintSalesCustRows();
+}
+
+function onSalesCustSearch(value) { salesCust.query = value; paintSalesCustRows(); }
+function setSalesCustBy(by) {
+  // The ranking is also part of the CSV link, so redraw the whole screen from the data already loaded.
+  salesCust.by = by;
+  if (salesCust.data) renderSalesCustomers(salesCust.data);
+}
+function showMoreCustomers(all) { salesCust.limit = all ? 100000 : salesCust.limit + 25; paintSalesCustRows(); }
+
+function paintSalesCustRows() {
+  const d = salesCust.data;
+  const rowsEl = document.getElementById('salesCustRows');
+  if (!d || !rowsEl) return;
+  const by = salesCust.by;
+
+  const ranked = d.customers.slice().sort((a, b) => by === 'orders'
+    ? ((b.orders - a.orders) || (b.amount - a.amount) || a.phone.localeCompare(b.phone))
+    : ((b.amount - a.amount) || (b.orders - a.orders) || a.phone.localeCompare(b.phone)));
+  ranked.forEach((c, i) => { c._rank = i + 1; });   // rank in the full list, kept while searching
+
+  const q = salesCust.query.trim().toLowerCase();
+  const qDigits = q.split('').filter(ch => ch >= '0' && ch <= '9').join('');
+  // Digits in the box only search phone numbers when the box holds nothing BUT a number
+  // (so a name like "Customer 12" is not matched against phones containing 12).
+  const phoneQuery = qDigits.length > 0 && q.split('').every(ch => (ch >= '0' && ch <= '9') || ' +-()'.indexOf(ch) >= 0);
+  const matched = q ? ranked.filter(c => (c.name || '').toLowerCase().indexOf(q) >= 0 || (phoneQuery && c.phone.indexOf(qDigits) >= 0)) : ranked;
+  const shown = q ? matched : matched.slice(0, salesCust.limit);
+
+  document.getElementById('salesCustSortRow').innerHTML =
+    '<button class="btn-quick ' + (by === 'amount' ? 'active' : '') + '" onclick="setSalesCustBy(\'amount\')">💰 Highest spend</button>' +
+    '<button class="btn-quick ' + (by === 'orders' ? 'active' : '') + '" onclick="setSalesCustBy(\'orders\')">🔁 Most orders</button>';
+  document.getElementById('salesCustCount').textContent =
+    'Showing ' + shown.length + ' of ' + matched.length + (q ? ' matching' : '') + ' customers';
+
+  if (matched.length === 0) { rowsEl.innerHTML = '<div class="sales-empty" style="padding:1.5rem 1rem;">No customers match.</div>'; return; }
+
+  const medals = ['🥇', '🥈', '🥉'];
+  rowsEl.innerHTML = shown.map(c =>
+    '<div class="cust-row">' +
+      '<div class="cust-rank">' + (c._rank <= 3 ? medals[c._rank - 1] : '#' + c._rank) + '</div>' +
+      '<div><div class="cust-name">' + escapeHtml(c.name || '(no name)') + '</div>' +
+        '<div class="cust-sub"><a href="tel:' + escapeHtml(c.phone) + '">' + escapeHtml(c.phone) + '</a> · avg ₹' + fmtRs(c.avg) + ' · last order ' + escapeHtml(fmtShortDate(c.last_order)) + '</div></div>' +
+      '<div class="cust-metric ' + (by === 'orders' ? 'hot' : '') + '"><b>' + c.orders + '</b><small>' + (c.orders === 1 ? 'order' : 'orders') + '</small></div>' +
+      '<div class="cust-metric ' + (by === 'amount' ? 'hot' : '') + '"><b>₹' + fmtRs(c.amount) + '</b><small>spent</small></div>' +
+    '</div>'
+  ).join('') +
+  (!q && matched.length > shown.length
+    ? '<div class="chip-row" style="margin-top:0.7rem;"><button class="btn-quick" onclick="showMoreCustomers(false)">Show 25 more</button><button class="btn-quick" onclick="showMoreCustomers(true)">Show all (' + matched.length + ')</button></div>'
+    : '');
+}
+
+// ── Sales per item ───────────────────────────────────────────────────
+// The search box is built once; typing only redraws the list below it, so the
+// cursor is never disturbed.
+function renderSalesItems(data) {
+  const main = document.getElementById('mainContent');
+  if (!data || !Array.isArray(data.items) || data.items.length === 0) {
+    salesItems.data = null;
+    main.innerHTML = renderSalesFilters() + '<div class="sales-empty">📭 No confirmed orders in this date range.</div>';
+    return;
+  }
+  salesItems.data = data;
+  if (salesItems.cat && data.categories.indexOf(salesItems.cat) < 0) salesItems.cat = '';
+
+  const catOptions = '<option value="">All categories</option>' + data.categories.map(c =>
+    '<option value="' + escapeHtml(c) + '"' + (c === salesItems.cat ? ' selected' : '') + '>' + escapeHtml(c) + '</option>'
+  ).join('');
+
+  main.innerHTML = renderSalesFilters() + '<div class="rise-in">' +
+    '<div class="sales-summary-card">' +
+      '<div class="sales-total-label">Items Sold</div>' +
+      '<div class="sales-total-value">' + data.total_qty + '</div>' +
+      '<div class="sales-total-sub">' + data.items.length + ' different items · ₹' + fmtMoney(data.total_revenue) + ' item sales · ' + data.start_date + (data.start_date !== data.end_date ? ' to ' + data.end_date : '') + '</div>' +
+    '</div>' +
+    '<div class="sales-section">' +
+      '<div class="sales-item-controls">' +
+        '<input type="text" id="salesItemSearch" class="search-input" placeholder="🔍 Search items..." value="' + escapeHtml(salesItems.query) + '" oninput="onSalesItemSearch(this.value)" autocomplete="off" autocorrect="off" spellcheck="false">' +
+        '<select id="salesItemCat" class="sales-item-cat" onchange="onSalesItemCat(this.value)">' + catOptions + '</select>' +
+      '</div>' +
+      '<div class="chip-row scroll-strip" id="salesItemSortRow"></div>' +
+      '<div class="sales-section-title" id="salesItemCount"></div>' +
+      '<div id="salesItemRows"></div>' +
+    '</div>' +
+  '</div>';
+  paintSalesItemRows();
+}
+
+function onSalesItemSearch(value) { salesItems.query = value; paintSalesItemRows(); }
+function onSalesItemCat(value) { salesItems.cat = value; paintSalesItemRows(); }
+function setSalesItemSort(sort) { salesItems.sort = sort; paintSalesItemRows(); }
+
+function paintSalesItemRows() {
+  const d = salesItems.data;
+  const rowsEl = document.getElementById('salesItemRows');
+  if (!d || !rowsEl) return;
+  const q = salesItems.query.trim().toLowerCase();
+  let rows = d.items.filter(it =>
+    (!salesItems.cat || it.category === salesItems.cat) && (!q || it.name.toLowerCase().indexOf(q) >= 0)
+  );
+  const s = salesItems.sort;
+  rows = rows.slice().sort((a, b) =>
+    s === 'name' ? a.name.localeCompare(b.name)
+    : s === 'revenue' ? ((b.revenue - a.revenue) || (b.qty - a.qty) || a.name.localeCompare(b.name))
+    : ((b.qty - a.qty) || (b.revenue - a.revenue) || a.name.localeCompare(b.name))
+  );
+
+  const sorts = [['qty', 'Most sold'], ['revenue', 'Highest sales'], ['name', 'A–Z']];
+  document.getElementById('salesItemSortRow').innerHTML = sorts.map(so =>
+    '<button class="btn-quick ' + (s === so[0] ? 'active' : '') + '" onclick="setSalesItemSort(\'' + so[0] + '\')">' + so[1] + '</button>'
+  ).join('');
+
+  const qtySum = rows.reduce((a, it) => a + it.qty, 0);
+  const revSum = rows.reduce((a, it) => a + it.revenue, 0);
+  document.getElementById('salesItemCount').textContent =
+    'Showing ' + rows.length + ' of ' + d.items.length + ' items · ' + (Math.round(qtySum * 100) / 100) + ' sold · ₹' + fmtMoney(revSum);
+
+  rowsEl.innerHTML = rows.length === 0
+    ? '<div class="sales-empty" style="padding:1.5rem 1rem;">No items match.</div>'
+    : rows.map(it =>
+        '<div class="sales-item-row">' +
+          '<div><div class="sales-item-name">' + escapeHtml(it.name) + '</div>' +
+          '<div class="sales-item-sub">' + escapeHtml(it.category) + ' · in ' + it.orders + (it.orders === 1 ? ' order' : ' orders') + '</div></div>' +
+          '<div class="sales-item-qty">×' + it.qty + '</div>' +
+          '<div class="sales-item-amt">₹' + fmtMoney(it.revenue) + '</div>' +
+        '</div>'
+      ).join('');
 }
 
 function renderSales(data) {
